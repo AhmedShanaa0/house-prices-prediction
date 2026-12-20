@@ -1,0 +1,109 @@
+"""Train from the command line: same steps as the notebook.
+
+uv run house-train                 # full run (30 search iterations per model, 5-fold CV)
+uv run house-train --n-iter 3      # quick run
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import KFold, cross_val_predict
+
+from .config import DATA_DIR, ID_COL, ROOT, SEED
+from .features import drop_outliers, feature_engineering
+from .models import BLEND_WEIGHTS, make_search
+
+log = logging.getLogger("house_prices")
+
+# same order as in the notebook
+SEARCH_ORDER = ["xgb", "ridge", "lgbm", "cat", "lasso"]
+
+
+def _py(value):
+    """numpy scalar -> plain Python, so it can be written to JSON."""
+    return value.item() if hasattr(value, "item") else value
+
+
+def run(data_dir: Path, output_dir: Path, n_iter: int = 30, folds: int = 5, seed: int = SEED) -> dict:
+    train = pd.read_csv(data_dir / "train.csv")
+    test = pd.read_csv(data_dir / "test.csv")
+    log.info("train %s | test %s", train.shape, test.shape)
+
+    train = drop_outliers(train)
+    train_fe = feature_engineering(train)
+    X = train_fe.drop(columns=["SalePrice", ID_COL])
+    y = np.log1p(train_fe["SalePrice"])
+    log.info("after cleaning and feature engineering: X %s", X.shape)
+
+    searches = {}
+    for name in SEARCH_ORDER:
+        log.info("Bayesian search: %s (%d iterations x %d-fold CV) ...", name, n_iter, folds)
+        searches[name] = make_search(name, n_iter=n_iter, folds=folds, seed=seed).fit(X, y)
+        log.info("  best CV RMSE: %.5f", -searches[name].best_score_)
+
+    models = {k: searches[k].best_estimator_ for k in ["cat", "xgb", "lgbm", "ridge", "lasso"]}
+
+    cv = KFold(folds, shuffle=True, random_state=seed)
+    oof = pd.DataFrame({k: cross_val_predict(m, X, y, cv=cv) for k, m in models.items()})
+
+    def rmse(p):
+        return float(np.sqrt(np.mean((y.values - p) ** 2)))
+
+    oof_rmse = {k: rmse(oof[k].values) for k in oof}
+    blend = sum(oof[k] * w for k, w in BLEND_WEIGHTS.items())
+    blend_rmse = rmse(blend.values)
+    log.info("OOF RMSE: %s", {k: round(v, 5) for k, v in oof_rmse.items()})
+    log.info("Blend RMSE: %.6f", blend_rmse)
+
+    X_test = feature_engineering(test).drop(columns=[ID_COL])
+    pred_log = sum(models[k].predict(X_test) * w for k, w in BLEND_WEIGHTS.items())
+    pred = np.expm1(pred_log)
+
+    for sub_dir in ("models", "reports", "submissions"):
+        (output_dir / sub_dir).mkdir(parents=True, exist_ok=True)
+    pd.DataFrame({"Id": test[ID_COL], "SalePrice": pred}).to_csv(
+        output_dir / "submissions" / "submission.csv", index=False
+    )
+    joblib.dump(models, output_dir / "models" / "tuned_models.joblib")
+
+    metrics = {
+        "target": "log1p(SalePrice)",
+        "metric": "RMSE",
+        "cv_folds": folds,
+        "search_iterations": n_iter,
+        "seed": seed,
+        "n_train_rows": int(len(X)),
+        "n_features": int(X.shape[1]),
+        "search_cv_rmse": {k: float(-s.best_score_) for k, s in searches.items()},
+        "oof_rmse": oof_rmse,
+        "blend_weights": BLEND_WEIGHTS,
+        "blend_rmse": blend_rmse,
+        "best_params": {k: {p: _py(v) for p, v in s.best_params_.items()} for k, s in searches.items()},
+    }
+    (output_dir / "reports" / "metrics.json").write_text(json.dumps(metrics, indent=2))
+    return metrics
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--data-dir", type=Path, default=DATA_DIR, help="folder with train.csv and test.csv")
+    p.add_argument("--output-dir", type=Path, default=ROOT, help="models/, reports/ and submissions/ go here")
+    p.add_argument("--n-iter", type=int, default=30, help="BayesSearchCV iterations per model")
+    p.add_argument("--folds", type=int, default=5, help="KFold splits")
+    p.add_argument("--seed", type=int, default=SEED)
+    a = p.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    metrics = run(a.data_dir, a.output_dir, a.n_iter, a.folds, a.seed)
+    log.info("Saved models, submission and metrics. Blend RMSE = %.5f", metrics["blend_rmse"])
+
+
+if __name__ == "__main__":
+    main()
