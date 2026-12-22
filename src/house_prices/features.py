@@ -33,7 +33,7 @@ def feature_engineering(df):
     }
     df = df.fillna(value=fill_values)
 
-    df["LotFrontage"] = df.groupby("Neighborhood")["LotFrontage"].transform(lambda s: s.fillna(s.median()))
+    # LotFrontage is imputed inside the pipeline (training-fold neighborhood medians only).
     df["MasVnrType"] = df["MasVnrType"].fillna("None")
 
     df["TotalSF"] = df["TotalBsmtSF"] + df["1stFlrSF"] + df["2ndFlrSF"]

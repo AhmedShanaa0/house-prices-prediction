@@ -17,39 +17,63 @@ RMSE on `log1p(SalePrice)` (lower is better), 5-fold shuffled `KFold`, 30 search
 
 | Model | Search CV RMSE | Out-of-fold RMSE |
 |---|---|---|
-| CatBoost | 0.1116 | 0.1119 |
+| CatBoost | 0.1115 | 0.1118 |
 | Lasso | 0.1137 | 0.1140 |
-| XGBoost | 0.1138 | 0.1136 |
+| XGBoost | 0.1159 | 0.1162 |
 | Ridge | 0.1183 | 0.1186 |
-| LightGBM | 0.1185 | 0.1189 |
-| **Weighted blend** | n/a | **0.1086** |
+| LightGBM | 0.1207 | 0.1210 |
+| **Weighted blend** | n/a | **0.1092** |
 
 Blend weights: CatBoost 0.30, Lasso 0.30, XGBoost 0.15, Ridge 0.15, LightGBM 0.10.
-All best hyperparameters are in [`reports/metrics.json`](reports/metrics.json).
+All best hyperparameters are in [`reports/metrics.json`](reports/metrics.json) (keys without the pipeline's
+`model__` prefix, the same schema `house-train` writes).
 
-The out-of-fold predictions use the same folds the hyperparameters were tuned on, and the blend weights were set by
-hand, so these numbers are somewhat optimistic compared to a truly unseen test set.
+> **Status and caveats — read before citing any number above:**
+>
+> * **Provenance:** the table is from the corrected rerun with `LotFrontage` imputation inside cross-validation,
+>   assembled from per-model checkpoint stages rather than one single `house-train` invocation (see the `source`
+>   field in `reports/metrics.json`; a fresh `house-train` run writes its own `source` text in the same schema).
+>   A median baseline has OOF RMSE 0.4003.
+> * **Every OOF figure is optimistic, not just the blend.** Each model's hyperparameters were selected by
+>   `BayesSearchCV` on the same 5 folds that then produced its out-of-fold predictions, so the per-model OOF
+>   RMSEs (CatBoost 0.1118 included) reuse the tuning folds and are biased low as estimates of unseen-data error.
+>   The blend adds a second layer: its weights were set by hand after seeing those OOF results, so **0.1092 is an
+>   exploratory figure — not an unseen-test estimate and not the headline claim**. An unbiased estimate would
+>   need nested cross-validation or a held-out test set.
+> * **Some choices were fixed before cross-validation** and are therefore not accounted for by the CV scores:
+>   the outlier rule (two houses with `GrLivArea` > 4000 and `SalePrice` < 300000 removed from the full training
+>   set, using the target), the constant fill values in feature engineering (e.g. `MSZoning` -> `RL`,
+>   `Electrical` -> `SBrkr`, chosen from EDA on the full data), and the list of skewed columns given a `log1p`
+>   transform. Only the fold-fitted steps (neighborhood `LotFrontage` medians, median imputation, encoders,
+>   scaler) are re-estimated inside each training fold.
+>
+> ![Exploratory blend residuals](reports/figures/residuals_blend_exploratory.png)
 
 ## Approach
 
 1. **Inspection and EDA:** missing values, unique values per column, distributions of ordinal, nominal and
    numerical features.
-2. **Cleaning:** two large houses (`GrLivArea` > 4000) with a low sale price are removed.
-3. **Feature engineering:** total area, total bathrooms, outdoor area, house / garage / remodel age, "has ..." flags,
-   quality x area interactions, and `log1p` on skewed area columns.
-4. **Preprocessing** (inside the pipeline): "feature absent" labels for columns where a missing value means no
-   garage, basement, pool, ..., median imputation for numbers, one-hot encoding for nominal features, ordered
-   encoding for ordinal features, `StandardScaler(with_mean=False)`.
-5. **Models:** XGBoost, Ridge, LightGBM, CatBoost and Lasso, each tuned with `BayesSearchCV`
-   (30 iterations, scoring `neg_root_mean_squared_error`).
-6. **Blend:** weighted average of the five models on the log scale, then `expm1` back to prices.
+2. **Cleaning (before CV):** two large houses (`GrLivArea` > 4000) with a low sale price (< 300000) are removed
+   from the full training set. This rule uses the target and is applied once, outside cross-validation.
+3. **Pipeline** (raw features in; every step below runs inside each CV fold):
+   `LotFrontage` filled with neighborhood medians fitted on the training fold only (an unseen neighborhood
+   falls back to the training-fold global median), then feature engineering as fixed rules (total area, total
+   bathrooms, outdoor area, house / garage / remodel age, "has ..." flags, quality x area interactions, constant
+   fill values and `log1p` on a skewed-column list — both chosen from EDA before CV, see the caveats above),
+   then "feature absent" labels for columns where a missing value means no garage, basement, pool, ..., median
+   imputation for numbers, one-hot encoding for nominal features, ordered encoding for ordinal features, and
+   `StandardScaler(with_mean=False)`.
+4. **Models:** XGBoost, Ridge, LightGBM, CatBoost and Lasso, each tuned with `BayesSearchCV`
+   (30 iterations, scoring `neg_root_mean_squared_error`) on the same 5 folds later used for the OOF predictions.
+5. **Blend:** weighted average of the five models on the log scale with hand-set weights, then `expm1` back to
+   prices. Exploratory only, for the reasons above.
 
 ## Project structure
 
 ```
 .
 ├── notebooks/
-│   └── 01_eda_and_modeling.ipynb   # step-by-step walkthrough with the results of the original run
+│   └── 01_eda_and_modeling.ipynb   # step-by-step walkthrough (EDA outputs kept; modeling outputs cleared, see below)
 ├── src/house_prices/               # the same pipeline as an installable package
 │   ├── config.py                   #   feature groups and category orders
 │   ├── features.py                 #   outlier removal + feature engineering
@@ -59,7 +83,10 @@ hand, so these numbers are somewhat optimistic compared to a truly unseen test s
 ├── tests/                          # pytest, runs on small synthetic data
 ├── data/                           # put train.csv and test.csv here (git-ignored)
 ├── models/                         # tuned models (git-ignored)
-├── reports/                        # metrics.json
+├── reports/
+│   ├── metrics.json                # corrected-rerun metrics (checkpoint stages; see its `source` field)
+│   └── figures/
+│       └── residuals_blend_exploratory.png
 ├── submissions/                    # generated submission.csv (git-ignored)
 ├── .github/                        # CI workflow + Dependabot
 ├── pyproject.toml                  # dependencies, tool config, `house-train` command
@@ -67,8 +94,13 @@ hand, so these numbers are somewhat optimistic compared to a truly unseen test s
 └── .pre-commit-config.yaml
 ```
 
-The notebook is self-contained and shows the analysis with its outputs. `src/` holds the same code as a package so
-the whole pipeline can be rerun with one command.
+The notebook is a self-contained walkthrough whose code matches `src/`. It was verified end to end by a full
+Restart & Run All in a temporary copy after the `LotFrontage` correction (all 73 code cells completed, matching
+`reports/metrics.json` within ~1e-6), but that verification copy was not saved back: its saved EDA/inspection outputs are from the original run,
+and the pre-fix modeling outputs (best parameters, OOF/blend RMSE, submission summary) were removed rather than
+left in place to be misread as current results. The corrected numbers above come from the checkpoint rerun of the
+`src/` pipeline recorded in `reports/metrics.json`. `src/` holds the same code as a package so the whole pipeline
+can be rerun with one command.
 
 ## Quickstart
 
@@ -105,15 +137,22 @@ CI runs the same checks on every push and pull request.
 ## Notes
 
 * `scikit-optimize` is no longer maintained and breaks with `scikit-learn` 1.10, so `scikit-learn` is pinned below 1.10.
-* The notebook is stored with its outputs; the large interactive estimator diagrams were removed from 7 outputs to
-  keep the file light (the text version of each output is kept).
+* The notebook keeps its EDA/inspection outputs from the original run (the large interactive estimator diagrams
+  were removed from 7 outputs to keep the file light; the text version of each output is kept). Its modeling
+  outputs were cleared after the `LotFrontage` correction. A full Restart & Run All in a temporary copy verified
+  the notebook end to end, but its saved outputs were not updated, so it shows no current model results — use
+  `reports/metrics.json` for those.
 
 ## Ideas for improvement
 
-* Several best hyperparameters sit on the edge of the search space (for example XGBoost `max_depth=2`,
-  `colsample_bytree=0.5`, `n_estimators=1500`; LightGBM `n_estimators=1500`), so widening those ranges may help.
-* Estimate the blend with nested cross-validation, and learn the weights (or stack the models) instead of fixing them.
-* Compute the `LotFrontage` neighborhood medians on the training data only and reuse them for the test set.
+* Several best hyperparameters from the corrected rerun sit on the edge of their search space (XGBoost
+  `colsample_bytree=0.5`, `learning_rate=0.01`, `min_child_weight=10`; LightGBM `learning_rate=0.01`,
+  `num_leaves=31`, `max_depth=8`, `colsample_bytree=1.0`, `subsample=1.0`), so widening those ranges may help.
+* Estimate performance with nested cross-validation (tuning and blend-weight learning inside the inner loop), or
+  hold out a test set, instead of reusing the tuning folds for OOF predictions and hand-setting the blend weights.
+* Move the pre-CV choices inside the folds — or at least sensitivity-check them: the outlier rule, the EDA-derived
+  constant fill values, and the skewed-column list are currently fixed before cross-validation.
+* Save a fresh end-to-end notebook run so its stored outputs match `src/` again (execution itself is verified).
 * Add early stopping to the boosted models.
 
 ## License

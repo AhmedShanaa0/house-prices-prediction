@@ -1,9 +1,17 @@
 # Data: never commit the dataset (size and license). See data/README.md
 data/*.csv
+data/*.parquet
+data/*.zip
 
-# Generated artifacts
+# Generated artifacts / serialized models / archives (anywhere in the repo)
 submissions/*.csv
 models/*.joblib
+*.parquet
+*.feather
+*.zip
+*.pkl
+*.pickle
+*.joblib
 
 # Python / tooling
 __pycache__/

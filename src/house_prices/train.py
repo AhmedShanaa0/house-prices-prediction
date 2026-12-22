@@ -14,10 +14,11 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.dummy import DummyRegressor
 from sklearn.model_selection import KFold, cross_val_predict
 
 from .config import DATA_DIR, ID_COL, ROOT, SEED
-from .features import drop_outliers, feature_engineering
+from .features import drop_outliers
 from .models import BLEND_WEIGHTS, make_search
 
 log = logging.getLogger("house_prices")
@@ -25,10 +26,23 @@ log = logging.getLogger("house_prices")
 # same order as in the notebook
 SEARCH_ORDER = ["xgb", "ridge", "lgbm", "cat", "lasso"]
 
+# canonical order for every per-model mapping written to metrics.json
+MODEL_ORDER = ["cat", "xgb", "lgbm", "ridge", "lasso"]
+
 
 def _py(value):
     """numpy scalar -> plain Python, so it can be written to JSON."""
     return value.item() if hasattr(value, "item") else value
+
+
+def _best_params(search) -> dict:
+    """Best hyperparameters without the pipeline's ``model__`` prefix, sorted by name.
+
+    This is the schema of the committed reports/metrics.json, so a fresh
+    ``house-train`` run writes the same shape (only the ``source`` text and
+    the numbers differ).
+    """
+    return {p.removeprefix("model__"): _py(v) for p, v in sorted(search.best_params_.items())}
 
 
 def run(data_dir: Path, output_dir: Path, n_iter: int = 30, folds: int = 5, seed: int = SEED) -> dict:
@@ -37,10 +51,10 @@ def run(data_dir: Path, output_dir: Path, n_iter: int = 30, folds: int = 5, seed
     log.info("train %s | test %s", train.shape, test.shape)
 
     train = drop_outliers(train)
-    train_fe = feature_engineering(train)
-    X = train_fe.drop(columns=["SalePrice", ID_COL])
-    y = np.log1p(train_fe["SalePrice"])
-    log.info("after cleaning and feature engineering: X %s", X.shape)
+    # Raw features enter the pipeline; imputation/feature engineering are fit per fold.
+    X = train.drop(columns=["SalePrice", ID_COL])
+    y = np.log1p(train["SalePrice"])
+    log.info("after outlier removal: X %s (raw features; engineering is inside the pipeline)", X.shape)
 
     searches = {}
     for name in SEARCH_ORDER:
@@ -48,7 +62,7 @@ def run(data_dir: Path, output_dir: Path, n_iter: int = 30, folds: int = 5, seed
         searches[name] = make_search(name, n_iter=n_iter, folds=folds, seed=seed).fit(X, y)
         log.info("  best CV RMSE: %.5f", -searches[name].best_score_)
 
-    models = {k: searches[k].best_estimator_ for k in ["cat", "xgb", "lgbm", "ridge", "lasso"]}
+    models = {k: searches[k].best_estimator_ for k in MODEL_ORDER}
 
     cv = KFold(folds, shuffle=True, random_state=seed)
     oof = pd.DataFrame({k: cross_val_predict(m, X, y, cv=cv) for k, m in models.items()})
@@ -56,13 +70,15 @@ def run(data_dir: Path, output_dir: Path, n_iter: int = 30, folds: int = 5, seed
     def rmse(p):
         return float(np.sqrt(np.mean((y.values - p) ** 2)))
 
+    baseline_oof = cross_val_predict(DummyRegressor(strategy="median"), X, y, cv=cv)
+    baseline_rmse = rmse(baseline_oof)
     oof_rmse = {k: rmse(oof[k].values) for k in oof}
     blend = sum(oof[k] * w for k, w in BLEND_WEIGHTS.items())
     blend_rmse = rmse(blend.values)
     log.info("OOF RMSE: %s", {k: round(v, 5) for k, v in oof_rmse.items()})
     log.info("Blend RMSE: %.6f", blend_rmse)
 
-    X_test = feature_engineering(test).drop(columns=[ID_COL])
+    X_test = test.drop(columns=[ID_COL])
     pred_log = sum(models[k].predict(X_test) * w for k, w in BLEND_WEIGHTS.items())
     pred = np.expm1(pred_log)
 
@@ -73,7 +89,28 @@ def run(data_dir: Path, output_dir: Path, n_iter: int = 30, folds: int = 5, seed
     )
     joblib.dump(models, output_dir / "models" / "tuned_models.joblib")
 
+    try:
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        fig_dir = output_dir / "reports" / "figures"
+        fig_dir.mkdir(parents=True, exist_ok=True)
+        plt.figure()
+        plt.scatter(blend, y - blend, s=8, alpha=0.6)
+        plt.axhline(0, color="red")
+        plt.xlabel("Blend OOF prediction (log1p price)")
+        plt.ylabel("Residual (log scale)")
+        plt.title("Exploratory blend residuals (same folds as tuning)")
+        plt.tight_layout()
+        plt.savefig(fig_dir / "residuals_blend_exploratory.png", dpi=150)
+        plt.close()
+    except ImportError:
+        log.info("matplotlib not installed; skipping residual figure")
+
     metrics = {
+        "source": "house-train run (src/house_prices/train.py); LotFrontage imputation inside CV",
         "target": "log1p(SalePrice)",
         "metric": "RMSE",
         "cv_folds": folds,
@@ -81,11 +118,22 @@ def run(data_dir: Path, output_dir: Path, n_iter: int = 30, folds: int = 5, seed
         "seed": seed,
         "n_train_rows": int(len(X)),
         "n_features": int(X.shape[1]),
-        "search_cv_rmse": {k: float(-s.best_score_) for k, s in searches.items()},
-        "oof_rmse": oof_rmse,
-        "blend_weights": BLEND_WEIGHTS,
+        "search_cv_rmse": {k: float(-searches[k].best_score_) for k in MODEL_ORDER},
+        "oof_rmse": {k: oof_rmse[k] for k in MODEL_ORDER},
+        "blend_weights": {k: BLEND_WEIGHTS[k] for k in MODEL_ORDER},
         "blend_rmse": blend_rmse,
-        "best_params": {k: {p: _py(v) for p, v in s.best_params_.items()} for k, s in searches.items()},
+        "baseline_oof_rmse": baseline_rmse,
+        "evaluation_protocol": (
+            "Hyperparameters were selected on the same folds used for the OOF predictions, so every "
+            "OOF RMSE (per-model and blend) is optimistic; blend weights are hand-set. Outlier removal "
+            "and the EDA-derived fill values / skewed-column list were fixed before CV. "
+            "Not an unseen-test estimate."
+        ),
+        "residual_summary_blend_exploratory": {
+            "mean_residual_log": float(np.mean(y.values - blend.values)),
+            "mae_log": float(np.mean(np.abs(y.values - blend.values))),
+        },
+        "best_params": {k: _best_params(searches[k]) for k in MODEL_ORDER},
     }
     (output_dir / "reports" / "metrics.json").write_text(json.dumps(metrics, indent=2))
     return metrics

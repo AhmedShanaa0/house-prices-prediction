@@ -5,13 +5,14 @@ from lightgbm import LGBMRegressor
 from sklearn.linear_model import Lasso, Ridge
 from sklearn.model_selection import KFold
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import FunctionTransformer, StandardScaler
 from skopt import BayesSearchCV
 from skopt.space import Categorical, Integer, Real
 from xgboost import XGBRegressor
 
 from .config import SEED
-from .preprocessing import build_preprocessor_ohe, build_preprocessor_si
+from .features import feature_engineering
+from .preprocessing import NeighborhoodMedianImputer, build_preprocessor_ohe, build_preprocessor_si
 
 search_space_XG = {
     "model__n_estimators": Integer(300, 1500),
@@ -86,6 +87,8 @@ def make_estimators():
 def make_pipeline(model):
     return Pipeline(
         [
+            ("lot_frontage", NeighborhoodMedianImputer()),
+            ("features", FunctionTransformer(feature_engineering, validate=False)),
             ("SI", build_preprocessor_si()),
             ("OHE", build_preprocessor_ohe()),
             ("scaler", StandardScaler(with_mean=False)),

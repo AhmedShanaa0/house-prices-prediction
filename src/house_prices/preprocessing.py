@@ -1,8 +1,11 @@
 """Imputation and encoding transformers (copied unchanged from the notebook)."""
 
+import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder
+from sklearn.utils.validation import check_is_fitted
 
 from .config import (
     no_alley,
@@ -61,3 +64,24 @@ def build_preprocessor_ohe():
 
     preprocessor_OHE.set_output(transform="pandas")
     return preprocessor_OHE
+
+
+class NeighborhoodMedianImputer(BaseEstimator, TransformerMixin):
+    """Fill LotFrontage with medians learned from the training fold only."""
+
+    def fit(self, X, y=None):
+        X = pd.DataFrame(X).copy()
+        self.global_median_ = float(X["LotFrontage"].median())
+        self.neighborhood_medians_ = X.groupby("Neighborhood")["LotFrontage"].median().dropna().to_dict()
+        self.feature_names_in_ = X.columns.to_numpy()
+        return self
+
+    def transform(self, X):
+        check_is_fitted(self)
+        X = pd.DataFrame(X).copy()
+        fill = X["Neighborhood"].map(self.neighborhood_medians_).fillna(self.global_median_)
+        X["LotFrontage"] = X["LotFrontage"].fillna(fill)
+        return X
+
+    def get_feature_names_out(self, input_features=None):
+        return self.feature_names_in_
